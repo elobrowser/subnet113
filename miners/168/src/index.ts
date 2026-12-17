@@ -1,0 +1,281 @@
+#!/usr/bin/env node
+import { forgetTaskLabel } from "./driver/task-label.js";
+import { pathToFileURL } from "node:url";
+
+import * as helpers from "./helpers.js";
+import { requestTaskSpacesEarly } from "./early-inventory.js";
+import {
+  clearPreferredTarget,
+  disposeBrowserRuntime,
+  forgetForeground,
+  invalidateSession,
+  setPreferredTarget,
+} from "./browser-runtime.js";
+import { formatCliLogValue } from "./format.js";
+import {
+  bufferOutput,
+  createRoundConsole,
+  installLifecycleFlush,
+  resetSink,
+} from "./output-sink.js";
+import { runMain } from "./run.js";
+import { installStaleEloBrowserGuard } from "./skill-migration.js";
+import { emitUpdateNotice } from "./update-notice.js";
+import { installPageContextGuard } from "./page-context-guard.js";
+import { disposeDownloadArtifacts } from "./driver/downloads.js";
+
+type HelperFunction = (...args: unknown[]) => unknown;
+type EloRuntime = Record<string, unknown> & {
+  helpers?: Record<string, HelperFunction>;
+  learnings?: Record<string, unknown>;
+  getBrowserVersion?: () => unknown | Promise<unknown>;
+  onCDPMessage?: (payload: string) => void;
+  onSendCDPMessageError?: (message: unknown, errorCode?: string) => void;
+};
+type InstallTarget = Record<string, unknown> & {
+  elo?: EloRuntime;
+};
+type InstallEloSdkOptions = {
+  context?: Record<string, unknown>;
+  ready?: unknown;
+  cliLog?: HelperFunction;
+};
+
+export * from "./helpers.js";
+export { runMain } from "./run.js";
+
+/** Release native callbacks before the host discards an embedded Node context. */
+export async function disposeEloSdk(target: InstallTarget = globalThis) {
+  disposeDownloadArtifacts();
+  disposeBrowserRuntime(target.elo);
+}
+
+const SYNC_HELPERS = new Set(["help"]);
+// Marks an elo runtime whose mutating methods have already been wrapped, so a
+// second installEloSdk call cannot double-wrap createTab / task-space methods.
+const ELO_WRAPPED = Symbol.for("eloBrowser.sdkWrapped");
+
+export function installEloSdk(
+  target: InstallTarget = globalThis,
+  options: InstallEloSdkOptions = {},
+) {
+  if (!target || typeof target !== "object") {
+    return target;
+  }
+  if (target === globalThis) installPageContextGuard(target);
+  const usingDefaultCliLog = !options.cliLog;
+  const cliLogFn = options.cliLog || createCliLog();
+  const context =
+    options.context ||
+    helpers.helperContext({}, { printHelp: (text) => cliLogFn(text) });
+  const readySignal = Promise.resolve(options.ready);
+  // The host may reject readiness before a helper is called. Mark the promise
+  // as observed while preserving the same rejection for every helper await.
+  void readySignal.catch(() => {});
+  const installed: Record<string, HelperFunction> = {};
+  for (const [name, value] of Object.entries(context)) {
+    if (typeof value !== "function") {
+      continue;
+    }
+    const exposed = SYNC_HELPERS.has(name)
+      ? value
+      : async (...args: unknown[]) => {
+          await readySignal;
+          return value(...args);
+        };
+    Object.defineProperty(target, name, {
+      value: exposed,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+    installed[name] = exposed as HelperFunction;
+  }
+  // Non-function values are intentionally absent from the normal helper loop.
+  // Install the 1.3 migration guard explicitly so embedded SDK execution and
+  // the direct CLI produce the same actionable error.
+  installStaleEloBrowserGuard(target);
+  Object.defineProperty(target, "cliLog", {
+    value: cliLogFn,
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+  installed.cliLog = cliLogFn;
+  Object.defineProperty(target, "console", {
+    value: createRoundConsole(
+      usingDefaultCliLog
+        ? undefined
+        : (line) => cliLogFn(line.endsWith("\n") ? line.slice(0, -1) : line),
+    ),
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+  if (usingDefaultCliLog) {
+    // SDK path: the host runs each heredoc in a fresh short-lived process and never
+    // calls execute(), so reset the per-run sink and flush it on process teardown.
+    resetSink();
+    installLifecycleFlush(process.stdout);
+  }
+  if (target.elo && typeof target.elo === "object") {
+    void emitUpdateNotice(target.elo, (line) => {
+      if (usingDefaultCliLog) bufferOutput(`${line}\n`);
+      else cliLogFn(line);
+    });
+    target.elo.helpers = installed;
+    target.elo.learnings = {};
+    if (!(target.elo as Record<symbol, unknown>)[ELO_WRAPPED]) {
+      const taskSelection: { spaceId?: unknown } = {};
+      // Also invalidate immediately for explicit user handoff and direct
+      // host calls issued outside the Page API, including failed switches.
+      for (const key of ["createTab", "createTaskSpace", "useTaskSpace",
+        "claimTaskSpace", "closeTaskSpace", "completeTaskSpace",
+        "handOffTaskSpace", "takeOverTaskSpace", "setAgentTaskState"]) {
+        const invoke = target.elo[key];
+        if (typeof invoke !== "function") continue;
+        target.elo[key] = function (...args: unknown[]) {
+          if (key !== "setAgentTaskState") forgetForeground();
+          forgetTaskLabel(this as object);
+          return invoke.apply(this, args);
+        };
+      }
+      wrapCreateTab(target.elo);
+      wrapUseTaskSpace(target.elo, taskSelection);
+      wrapInvalidating(
+        target.elo,
+        ["closeTaskSpace", "createTaskSpace", "claimTaskSpace"],
+        () => {
+          taskSelection.spaceId = undefined;
+        },
+      );
+      Object.defineProperty(target.elo, ELO_WRAPPED, {
+        value: true,
+        enumerable: false,
+      });
+    }
+    exposeEloMethods(target, target.elo);
+  }
+  return target;
+}
+
+if (isDirectCli()) {
+  try {
+    process.exitCode = await runMain();
+  } catch (error) {
+    console.error(error?.stack || error?.message || String(error));
+    process.exitCode = 1;
+  } finally {
+    disposeDownloadArtifacts();
+  }
+} else {
+  installEloSdk();
+  requestTaskSpacesEarly();
+}
+
+function createCliLog() {
+  return (...args: unknown[]) => {
+    // Buffer instead of writing through: a hard stop later in the run must be able to
+    // discard everything logged so far. The buffer is flushed on process teardown.
+    bufferOutput(`${args.map(formatCliLogValue).join(" ")}\n`);
+  };
+}
+
+function isDirectCli() {
+  return (
+    process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url
+  );
+}
+
+function wrapInvalidating(
+  elo: EloRuntime,
+  methodNames: string[],
+  resetSelection: () => void = () => {},
+) {
+  for (const name of methodNames) {
+    const original = elo[name];
+    if (typeof original !== "function") continue;
+    const after = () => {
+      resetSelection();
+      invalidateSession();
+      clearPreferredTarget();
+    };
+    elo[name] = function (...args: unknown[]) {
+      const result = original.apply(this, args);
+      if (result && typeof result.then === "function") {
+        return result.then((value) => {
+          after();
+          return value;
+        });
+      }
+      after();
+      return result;
+    };
+  }
+}
+
+function wrapUseTaskSpace(elo: EloRuntime, selection: { spaceId?: unknown }) {
+  // File chooser waits and other event subscriptions span multiple Page calls.
+  // Re-selecting the same space must preserve their CDP session; changing the
+  // space still invalidates every session because native routing is global.
+  const original = elo.useTaskSpace;
+  if (typeof original !== "function") return;
+  const after = (spaceId: unknown, value: unknown) => {
+    if (value && typeof value === "object" && Object.hasOwn(value, "error")) {
+      return value;
+    }
+    if (selection.spaceId !== spaceId) {
+      invalidateSession();
+      clearPreferredTarget();
+      selection.spaceId = spaceId;
+    }
+    return value;
+  };
+  elo.useTaskSpace = function (...args: unknown[]) {
+    const result = original.apply(this, args);
+    if (result && typeof result.then === "function") {
+      return result.then((value) => after(args[0], value));
+    }
+    return after(args[0], result);
+  };
+}
+
+function wrapCreateTab(elo: EloRuntime) {
+  const original = elo.createTab;
+  if (typeof original !== "function") return;
+  elo.createTab = function (...args: unknown[]) {
+    const result = original.apply(this, args);
+    if (result && typeof result.then === "function") {
+      return result.then((value) => {
+        const id = value?.targetId || value?.result?.targetId;
+        if (id) setPreferredTarget(id);
+        return value;
+      });
+    }
+    return result;
+  };
+}
+
+function exposeEloMethods(target: InstallTarget, elo: EloRuntime) {
+  const skip = new Set([
+    "helpers",
+    "learnings",
+    "useTaskSpace",
+    "createTaskSpace",
+    "claimTaskSpace",
+    "closeTaskSpace",
+  ]);
+  for (const key of Object.keys(elo)) {
+    if (skip.has(key)) continue;
+    if (key in target) continue;
+    const value = elo[key];
+    if (typeof value !== "function") continue;
+    const bound = value.bind(elo);
+    Object.defineProperty(target, key, {
+      value: bound,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  }
+}
